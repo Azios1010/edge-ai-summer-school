@@ -440,8 +440,14 @@ class QnnRunner {
     }
     bool found = false;
     for (uint32_t i = 0; i < provider_count; ++i) {
-      if (providers[i]->apiVersion.coreApiVersion.major == QNN_API_VERSION_MAJOR) {
+      if (providers[i]->apiVersion.coreApiVersion.major == QNN_API_VERSION_MAJOR &&
+          providers[i]->apiVersion.coreApiVersion.minor >= QNN_API_VERSION_MINOR) {
         qnn_ = providers[i]->QNN_INTERFACE_VER_NAME;
+        std::fprintf(stderr, "QNN core interface: runtime=%u.%u.%u headers=%u.%u.%u\n",
+                     providers[i]->apiVersion.coreApiVersion.major,
+                     providers[i]->apiVersion.coreApiVersion.minor,
+                     providers[i]->apiVersion.coreApiVersion.patch,
+                     QNN_API_VERSION_MAJOR, QNN_API_VERSION_MINOR, QNN_API_VERSION_PATCH);
         found = true;
         break;
       }
@@ -476,7 +482,49 @@ class QnnRunner {
       fail("QnnBackend_create failed");
     }
     if (qnn_.deviceCreate) {
-      const Qnn_ErrorHandle_t status = qnn_.deviceCreate(log_, nullptr, &device_);
+      if (!qnn_.deviceGetPlatformInfo) {
+        fail("QnnDevice_getPlatformInfo is unavailable");
+      }
+
+      const QnnDevice_PlatformInfo_t* platform_info = nullptr;
+      const Qnn_ErrorHandle_t platform_status =
+          qnn_.deviceGetPlatformInfo(log_, &platform_info);
+      if (platform_status != QNN_SUCCESS || !platform_info ||
+          platform_info->v1.numHwDevices == 0 || !platform_info->v1.hwDevices) {
+        fail("QnnDevice_getPlatformInfo failed with status " +
+             std::to_string(platform_status));
+      }
+
+      const QnnDevice_HardwareDeviceInfo_t& available_device =
+          platform_info->v1.hwDevices[0];
+      if (available_device.v1.numCores == 0 || !available_device.v1.cores) {
+        fail("QNN platform device 0 reported no HTP cores");
+      }
+
+      QnnDevice_CoreInfo_t selected_core = QNN_DEVICE_CORE_INFO_INIT;
+      selected_core.v1.coreId = available_device.v1.cores[0].v1.coreId;
+      selected_core.v1.coreType = available_device.v1.cores[0].v1.coreType;
+
+      QnnDevice_HardwareDeviceInfo_t selected_device = QNN_DEVICE_HARDWARE_DEVICE_INFO_INIT;
+      selected_device.v1.deviceId = available_device.v1.deviceId;
+      selected_device.v1.deviceType = available_device.v1.deviceType;
+      selected_device.v1.numCores = 1;
+      selected_device.v1.cores = &selected_core;
+
+      QnnDevice_PlatformInfo_t selected_platform = QNN_DEVICE_PLATFORM_INFO_INIT;
+      selected_platform.v1.numHwDevices = 1;
+      selected_platform.v1.hwDevices = &selected_device;
+
+      QnnDevice_Config_t device_config = QNN_DEVICE_CONFIG_INIT;
+      device_config.option = QNN_DEVICE_CONFIG_OPTION_PLATFORM_INFO;
+      device_config.hardwareInfo = &selected_platform;
+      const QnnDevice_Config_t* device_configs[] = {&device_config, nullptr};
+
+      std::fprintf(stderr, "Creating HTP device: device_id=%u core_id=%u core_type=%u\n",
+                   selected_device.v1.deviceId, selected_core.v1.coreId,
+                   selected_core.v1.coreType);
+      const Qnn_ErrorHandle_t status =
+          qnn_.deviceCreate(log_, device_configs, &device_);
       if (status != QNN_SUCCESS && status != QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE) {
         fail("QnnDevice_create failed with status " + std::to_string(status));
       }
