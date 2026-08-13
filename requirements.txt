@@ -1,0 +1,11 @@
+torch>=2.0
+torchvision>=0.15
+onnx>=1.14
+onnxruntime>=1.16
+opencv-python>=4.8
+numpy>=1.24
+psutil>=5.9
+gradio>=5.0
+huggingface_hub
+transformers
+onnxscript
