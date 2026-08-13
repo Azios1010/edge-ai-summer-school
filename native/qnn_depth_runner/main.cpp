@@ -90,7 +90,10 @@ Options parse_options(int argc, char** argv) {
 
 class SharedLibrary {
  public:
-  explicit SharedLibrary(const std::string& path) : path_(path), handle_(dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+  explicit SharedLibrary(const std::string& path, bool export_symbols = false)
+      : path_(path),
+        handle_(dlopen(path.c_str(),
+                       RTLD_NOW | (export_symbols ? RTLD_GLOBAL : RTLD_LOCAL))) {
     if (!handle_) fail("dlopen failed for " + path + ": " + dlerror());
   }
   ~SharedLibrary() {
@@ -285,7 +288,9 @@ class QnnRunner {
  public:
   explicit QnnRunner(const Options& options)
       : options_(options),
-        backend_library_(options.backend_path),
+        // Qualcomm's QNN sample loader exposes backend symbols globally so
+        // dynamically loaded HTP stub/FastRPC components can resolve them.
+        backend_library_(options.backend_path, true),
         system_library_(options.system_path),
         context_binary_(read_binary(options.context_path)) {
     load_interfaces();
