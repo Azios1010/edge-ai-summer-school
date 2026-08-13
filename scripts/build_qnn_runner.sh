@@ -44,8 +44,24 @@ if (( ${#missing_headers[@]} > 0 )); then
   exit 1
 fi
 
+qnn_api_major="$(awk '$1 == "#define" && $2 == "QNN_API_VERSION_MAJOR" { print $3 }' \
+  "${QNN_INCLUDE_DIR}/QnnInterface.h" | tail -n 1)"
+qnn_api_minor="$(awk '$1 == "#define" && $2 == "QNN_API_VERSION_MINOR" { print $3 }' \
+  "${QNN_INCLUDE_DIR}/QnnInterface.h" | tail -n 1)"
+expected_api_major="${QNN_EXPECTED_API_MAJOR:-2}"
+expected_api_minor="${QNN_EXPECTED_API_MINOR:-34}"
+
+if [[ "${qnn_api_major}" != "${expected_api_major}" ]] || \
+   [[ "${qnn_api_minor}" != "${expected_api_minor}" ]]; then
+  echo "ERROR: QNN header API ${qnn_api_major:-unknown}.${qnn_api_minor:-unknown} does not match the" >&2
+  echo "QAIRT 2.45 runtime API ${expected_api_major}.${expected_api_minor} on this AIBOX." >&2
+  echo "Use the include/QNN directory from the matching QAIRT 2.45.0.260326 SDK." >&2
+  echo "Do not build this runner with /opt/qcom/qirp-sdk/include (API 2.21)." >&2
+  exit 1
+fi
+
 echo "QAIRT runtime root: ${QAIRT_ROOT}" >&2
-echo "QNN header root: ${QNN_INCLUDE_DIR}" >&2
+echo "QNN header root: ${QNN_INCLUDE_DIR} (API ${qnn_api_major}.${qnn_api_minor})" >&2
 
 cmake -S "${PROJECT_ROOT}/native/qnn_depth_runner" \
       -B "${BUILD_DIR}" \

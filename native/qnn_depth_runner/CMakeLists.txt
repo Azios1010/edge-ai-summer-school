@@ -46,8 +46,24 @@ foreach(_header IN LISTS _required_qnn_headers)
     endif()
 endforeach()
 
+file(STRINGS "${QNN_INCLUDE_DIR}/QnnInterface.h" _qnn_api_major_line
+     REGEX "^#define[ \t]+QNN_API_VERSION_MAJOR[ \t]+[0-9]+")
+file(STRINGS "${QNN_INCLUDE_DIR}/QnnInterface.h" _qnn_api_minor_line
+     REGEX "^#define[ \t]+QNN_API_VERSION_MINOR[ \t]+[0-9]+")
+string(REGEX MATCH "[0-9]+$" QNN_HEADER_API_MAJOR "${_qnn_api_major_line}")
+string(REGEX MATCH "[0-9]+$" QNN_HEADER_API_MINOR "${_qnn_api_minor_line}")
+set(QNN_EXPECTED_API_MAJOR "2" CACHE STRING "Expected QNN core API major for QAIRT runtime")
+set(QNN_EXPECTED_API_MINOR "34" CACHE STRING "Expected QNN core API minor for QAIRT runtime")
+if(NOT QNN_HEADER_API_MAJOR STREQUAL QNN_EXPECTED_API_MAJOR OR
+   NOT QNN_HEADER_API_MINOR STREQUAL QNN_EXPECTED_API_MINOR)
+    message(FATAL_ERROR
+        "QNN header API ${QNN_HEADER_API_MAJOR}.${QNN_HEADER_API_MINOR} does not match "
+        "QAIRT runtime API ${QNN_EXPECTED_API_MAJOR}.${QNN_EXPECTED_API_MINOR}. "
+        "Use include/QNN from the matching QAIRT 2.45.0.260326 SDK.")
+endif()
+
 message(STATUS "QAIRT runtime root: ${QAIRT_ROOT}")
-message(STATUS "QNN header root: ${QNN_INCLUDE_DIR}")
+message(STATUS "QNN header root: ${QNN_INCLUDE_DIR} (API ${QNN_HEADER_API_MAJOR}.${QNN_HEADER_API_MINOR})")
 
 add_executable(qnn_depth_runner main.cpp)
 target_include_directories(qnn_depth_runner PRIVATE "${QNN_INCLUDE_DIR}")

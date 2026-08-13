@@ -125,10 +125,6 @@ The runner validates the context metadata before inference:
 - Output: `[1, 1, 518, 518]`, float32, 1,073,296 bytes.
 - Exactly one graph, one input, and one output.
 
-On embedded Linux, the runner initializes FastRPC once through
-`/usr/lib/libcdsprpc.so` before creating the HTP device. Set
-`SS_EDGEAI_RPCMEM_LIBRARY` only if the board provides that library elsewhere.
-
 Build natively on the AIBOX:
 
 ```bash
@@ -136,15 +132,19 @@ cd /root/SS-edgeAI
 QAIRT_ROOT=/opt/qairt-2.45 bash scripts/build_qnn_runner.sh
 ```
 
-The AIBOX runtime installation may contain only shared libraries under
-`/opt/qairt-2.45`, while the development headers are supplied by the board's
-QIRP SDK. The build script detects `/opt/qcom/qirp-sdk/include` automatically.
-To select it explicitly without changing either installation:
+The AIBOX runtime installation contains shared libraries but not its matching
+development headers. This runner must be compiled with the headers from QAIRT
+2.45.0.260326 (QNN core API 2.34). The board's
+`/opt/qcom/qirp-sdk/include` is API 2.21 and is intentionally rejected by the
+build script because it does not match the loaded HTP interface.
+
+After extracting only `include/QNN` from the matching QAIRT SDK, select it
+without changing the runtime installation:
 
 ```bash
 cd /root/SS-edgeAI
 QAIRT_ROOT=/opt/qairt-2.45 \
-QNN_INCLUDE_DIR=/opt/qcom/qirp-sdk/include \
+QNN_INCLUDE_DIR=/root/qairt-2.45-sdk/include/QNN \
 bash scripts/build_qnn_runner.sh
 ```
 
