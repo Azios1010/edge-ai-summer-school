@@ -22,7 +22,7 @@ class OrtDepthEstimator(BaseEstimator):
             }
             if os.path.exists(ctx_path):
                 qnn_options['qnn_context_cache_path'] = ctx_path
-            providers = [('QNNExecutionProvider', qnn_options), 'CPUExecutionProvider']
+            providers = [('QNNExecutionProvider', qnn_options)]
         else:
             providers = ['CPUExecutionProvider']
             
@@ -30,6 +30,10 @@ class OrtDepthEstimator(BaseEstimator):
         try:
             sess_options = ort.SessionOptions()
             sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            if self.backend in ["npu", "qnn"]:
+                # A requested NPU run must fail if any node would be assigned to
+                # CPU. Provider presence alone is not proof of full HTP execution.
+                sess_options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
             self.session = ort.InferenceSession(self.model_path, sess_options=sess_options, providers=providers)
             self.input_name = self.session.get_inputs()[0].name
             self.output_name = self.session.get_outputs()[0].name

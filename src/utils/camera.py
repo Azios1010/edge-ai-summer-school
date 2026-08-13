@@ -41,6 +41,8 @@ class CameraStream:
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
             
         self.frame = None
+        self.frame_sequence = 0
+        self.frame_timestamp = 0.0
         self.running = True
         self.lock = threading.Lock()
         
@@ -58,6 +60,8 @@ class CameraStream:
             if ret:
                 with self.lock:
                     self.frame = frame
+                    self.frame_sequence += 1
+                    self.frame_timestamp = time.perf_counter()
             else:
                 # If RTSP stream disconnects, try to reconnect
                 self.cap.release()
@@ -68,6 +72,18 @@ class CameraStream:
             if self.frame is not None:
                 return self.frame.copy() if copy else self.frame
             return None
+
+    def read_latest(self, after_sequence: int = -1, copy: bool = False):
+        """Return only a frame newer than ``after_sequence``.
+
+        The capture thread stores a single latest frame, so camera frames are
+        dropped instead of queued while inference is busy.
+        """
+        with self.lock:
+            if self.frame is None or self.frame_sequence == after_sequence:
+                return None, after_sequence, self.frame_timestamp
+            frame = self.frame.copy() if copy else self.frame
+            return frame, self.frame_sequence, self.frame_timestamp
 
     def release(self) -> None:
         self.running = False

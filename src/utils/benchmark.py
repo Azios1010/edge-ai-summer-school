@@ -1,8 +1,23 @@
 import time
-import psutil
 import os
 import json
 import numpy as np
+
+
+def _process_rss_mb() -> float:
+    try:
+        import psutil
+
+        return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+    except ImportError:
+        # Linux target fallback; keeps inference usable when the optional
+        # psutil package is unavailable.
+        try:
+            with open("/proc/self/statm", "r", encoding="ascii") as statm:
+                resident_pages = int(statm.read().split()[1])
+            return resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+        except (OSError, IndexError, ValueError, AttributeError):
+            return float("nan")
 
 def run_benchmark(estimator, input_tensor: np.ndarray, 
                   warmup: int = 5, runs: int = 50) -> dict:
@@ -17,15 +32,14 @@ def run_benchmark(estimator, input_tensor: np.ndarray,
     print(f"Starting benchmark... Warmup: {warmup}, Runs: {runs}")
     
     # Measure memory before
-    process = psutil.Process(os.getpid())
-    mem_before = process.memory_info().rss / (1024 * 1024) # MB
+    mem_before = _process_rss_mb()
     
     # Warmup
     for _ in range(warmup):
         estimator.predict(input_tensor)
         
     # Measure memory after warmup (model loaded and memory allocated)
-    mem_after = process.memory_info().rss / (1024 * 1024) # MB
+    mem_after = _process_rss_mb()
     
     # Benchmark runs
     latencies = []

@@ -110,3 +110,66 @@ python -m src.cli --input data/input/sample.jpg --backend cpu --output data/outp
 - The default model path is configured in `src/core/config.py`.
 - The Gradio app lives in `src/ui/demo_app.py`.
 - Camera mode uses the device stream path defined in the app and is intended for the AI Box environment.
+
+## Persistent QNN HTP Runner (QAIRT 2.45)
+
+The preferred `--backend npu` path is a long-lived native process. It loads
+`model.serialized.bin`, creates the HTP backend/device/context, and retrieves the
+graph once. Python sends fixed-size float32 tensors over stdin/stdout; stdout is
+binary-only and native logs go to stderr. The legacy per-frame `qnn-net-run`
+backend remains an explicitly labelled fallback.
+
+The runner validates the context metadata before inference:
+
+- Input: `[1, 518, 518, 3]`, float32, 3,219,888 bytes.
+- Output: `[1, 1, 518, 518]`, float32, 1,073,296 bytes.
+- Exactly one graph, one input, and one output.
+
+Build natively on the AIBOX:
+
+```bash
+cd /root/SS-edgeAI
+QAIRT_ROOT=/opt/qairt-2.45 bash scripts/build_qnn_runner.sh
+```
+
+Run the existing camera command with native per-frame profiling enabled:
+
+```bash
+cd /root/SS-edgeAI
+export LD_LIBRARY_PATH=/opt/qairt-2.45/lib/aarch64-oe-linux-gcc11.2:${LD_LIBRARY_PATH:-}
+export ADSP_LIBRARY_PATH=/opt/qairt-2.45/lib/hexagon-v73/unsigned
+/data/local/tmp/yolo-gradio-venv/bin/python -m src.cli \
+  --camera 2 \
+  --backend npu \
+  --profile \
+  --output data/output/camera_npu.mp4
+```
+
+Compare one deterministic tensor against the legacy `qnn-net-run` path:
+
+```bash
+cd /root/SS-edgeAI
+/data/local/tmp/yolo-gradio-venv/bin/python -m scripts.validate_qnn_persistent
+```
+
+Exercise 50 inferences in one native process:
+
+```bash
+cd /root/SS-edgeAI
+/data/local/tmp/yolo-gradio-venv/bin/python -m scripts.benchmark_qnn_persistent \
+  --warmup 2 --runs 50 --profile
+```
+
+Startup proof is emitted on stderr and includes:
+
+```text
+Context loaded once: ...
+HTP performance profile: sustained_high_performance ...
+QNN_PERSISTENT_READY backend=HTP ... context_loads=1
+```
+
+Shutdown prints the number of graph executions and the average native execute
+time. A normal profiled frame reports preprocess, IPC write/read, native QNN
+execute, postprocess, total latency, FPS, capture age, and discarded camera
+frames. If persistent initialization and every other NPU backend fail, an
+explicit NPU request raises an error; it does not silently run on CPU.

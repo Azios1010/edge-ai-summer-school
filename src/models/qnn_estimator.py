@@ -16,6 +16,13 @@ class QnnDepthEstimator(BaseEstimator):
         # Enforce exact QAIRT 2.45 matching toolchain and libraries
         self.qnn_net_run = "/opt/qairt-2.45/bin/aarch64-oe-linux-gcc11.2/qnn-net-run"
         self.htp_backend = "/opt/qairt-2.45/lib/aarch64-oe-linux-gcc11.2/libQnnHtp.so"
+
+        if not os.path.isfile(self.model_file_path):
+            raise FileNotFoundError(f"QNN model not found: {self.model_file_path}")
+        if not os.path.isfile(self.qnn_net_run):
+            raise FileNotFoundError(f"qnn-net-run not found: {self.qnn_net_run}")
+        if not os.path.isfile(self.htp_backend):
+            raise FileNotFoundError(f"QNN HTP backend not found: {self.htp_backend}")
         
         # Prefer /dev/shm (RAM-backed) over /tmp to avoid disk I/O
         shm_base = "/dev/shm"
