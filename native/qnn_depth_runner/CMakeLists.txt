@@ -46,12 +46,25 @@ foreach(_header IN LISTS _required_qnn_headers)
     endif()
 endforeach()
 
-file(STRINGS "${QNN_INCLUDE_DIR}/QnnInterface.h" _qnn_api_major_line
-     REGEX "^#define[ \t]+QNN_API_VERSION_MAJOR[ \t]+[0-9]+")
-file(STRINGS "${QNN_INCLUDE_DIR}/QnnInterface.h" _qnn_api_minor_line
-     REGEX "^#define[ \t]+QNN_API_VERSION_MINOR[ \t]+[0-9]+")
-string(REGEX MATCH "[0-9]+$" QNN_HEADER_API_MAJOR "${_qnn_api_major_line}")
-string(REGEX MATCH "[0-9]+$" QNN_HEADER_API_MINOR "${_qnn_api_minor_line}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qnn_api_version.cpp"
+     "#include <QnnInterface.h>\n"
+     "static_assert(QNN_API_VERSION_MAJOR >= 0);\n")
+execute_process(
+    COMMAND "${CMAKE_CXX_COMPILER}" -I${QNN_INCLUDE_DIR} -dM -E -x c++
+            "${CMAKE_CURRENT_BINARY_DIR}/qnn_api_version.cpp"
+    RESULT_VARIABLE _qnn_preprocess_status
+    OUTPUT_VARIABLE _qnn_predefined_macros
+    ERROR_VARIABLE _qnn_preprocess_error
+)
+if(NOT _qnn_preprocess_status EQUAL 0)
+    message(FATAL_ERROR "Failed to preprocess QNN headers: ${_qnn_preprocess_error}")
+endif()
+string(REGEX MATCH "#define[ \t]+QNN_API_VERSION_MAJOR[ \t]+([0-9]+)"
+       _qnn_api_major_match "${_qnn_predefined_macros}")
+set(QNN_HEADER_API_MAJOR "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+QNN_API_VERSION_MINOR[ \t]+([0-9]+)"
+       _qnn_api_minor_match "${_qnn_predefined_macros}")
+set(QNN_HEADER_API_MINOR "${CMAKE_MATCH_1}")
 set(QNN_EXPECTED_API_MAJOR "2" CACHE STRING "Expected QNN core API major for QAIRT runtime")
 set(QNN_EXPECTED_API_MINOR "34" CACHE STRING "Expected QNN core API minor for QAIRT runtime")
 if(NOT QNN_HEADER_API_MAJOR STREQUAL QNN_EXPECTED_API_MAJOR OR

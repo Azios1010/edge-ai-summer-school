@@ -44,10 +44,12 @@ if (( ${#missing_headers[@]} > 0 )); then
   exit 1
 fi
 
+qnn_macros="$(printf '#include <QnnInterface.h>\n' | \
+  "${CXX:-c++}" -I"${QNN_INCLUDE_DIR}" -dM -E -x c++ -)"
 qnn_api_major="$(awk '$1 == "#define" && $2 == "QNN_API_VERSION_MAJOR" { print $3 }' \
-  "${QNN_INCLUDE_DIR}/QnnInterface.h" | tail -n 1)"
+  <<<"${qnn_macros}" | tail -n 1)"
 qnn_api_minor="$(awk '$1 == "#define" && $2 == "QNN_API_VERSION_MINOR" { print $3 }' \
-  "${QNN_INCLUDE_DIR}/QnnInterface.h" | tail -n 1)"
+  <<<"${qnn_macros}" | tail -n 1)"
 expected_api_major="${QNN_EXPECTED_API_MAJOR:-2}"
 expected_api_minor="${QNN_EXPECTED_API_MINOR:-34}"
 
