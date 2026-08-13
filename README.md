@@ -132,6 +132,18 @@ cd /root/SS-edgeAI
 QAIRT_ROOT=/opt/qairt-2.45 bash scripts/build_qnn_runner.sh
 ```
 
+The AIBOX runtime installation may contain only shared libraries under
+`/opt/qairt-2.45`, while the development headers are supplied by the board's
+QIRP SDK. The build script detects `/opt/qcom/qirp-sdk/include` automatically.
+To select it explicitly without changing either installation:
+
+```bash
+cd /root/SS-edgeAI
+QAIRT_ROOT=/opt/qairt-2.45 \
+QNN_INCLUDE_DIR=/opt/qcom/qirp-sdk/include \
+bash scripts/build_qnn_runner.sh
+```
+
 Run the existing camera command with native per-frame profiling enabled:
 
 ```bash

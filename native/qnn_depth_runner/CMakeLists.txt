@@ -5,18 +5,49 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(QAIRT_ROOT "$ENV{QAIRT_ROOT}" CACHE PATH "QAIRT SDK root")
+set(QAIRT_ROOT "$ENV{QAIRT_ROOT}" CACHE PATH "QAIRT runtime root")
 if(NOT QAIRT_ROOT)
     set(QAIRT_ROOT "/opt/qairt-2.45")
 endif()
 
-set(QNN_INCLUDE_DIR "${QAIRT_ROOT}/include/QNN")
-if(NOT EXISTS "${QNN_INCLUDE_DIR}/QnnInterface.h")
-    message(FATAL_ERROR "QnnInterface.h not found under ${QNN_INCLUDE_DIR}; set QAIRT_ROOT to QAIRT 2.45")
+set(QNN_INCLUDE_DIR "$ENV{QNN_INCLUDE_DIR}" CACHE PATH
+    "Directory containing QnnInterface.h plus the HTP/ and System/ subdirectories")
+
+if(NOT QNN_INCLUDE_DIR)
+    set(_qnn_include_candidates
+        "${QAIRT_ROOT}/include/QNN"
+        "${QAIRT_ROOT}/include"
+        "/opt/qcom/qirp-sdk/include"
+    )
+    foreach(_candidate IN LISTS _qnn_include_candidates)
+        if(EXISTS "${_candidate}/QnnInterface.h"
+           AND EXISTS "${_candidate}/HTP/QnnHtpDevice.h"
+           AND EXISTS "${_candidate}/System/QnnSystemInterface.h")
+            set(QNN_INCLUDE_DIR "${_candidate}")
+            break()
+        endif()
+    endforeach()
 endif()
-if(NOT EXISTS "${QNN_INCLUDE_DIR}/System/QnnSystemInterface.h")
-    message(FATAL_ERROR "QnnSystemInterface.h not found under ${QNN_INCLUDE_DIR}/System")
-endif()
+
+set(_required_qnn_headers
+    QnnCommon.h
+    QnnDevice.h
+    QnnInterface.h
+    QnnTypes.h
+    HTP/QnnHtpDevice.h
+    HTP/QnnHtpPerfInfrastructure.h
+    System/QnnSystemInterface.h
+)
+foreach(_header IN LISTS _required_qnn_headers)
+    if(NOT EXISTS "${QNN_INCLUDE_DIR}/${_header}")
+        message(FATAL_ERROR
+            "Required header ${_header} not found under '${QNN_INCLUDE_DIR}'. "
+            "Set QNN_INCLUDE_DIR to the directory containing QnnInterface.h, HTP/, and System/.")
+    endif()
+endforeach()
+
+message(STATUS "QAIRT runtime root: ${QAIRT_ROOT}")
+message(STATUS "QNN header root: ${QNN_INCLUDE_DIR}")
 
 add_executable(qnn_depth_runner main.cpp)
 target_include_directories(qnn_depth_runner PRIVATE "${QNN_INCLUDE_DIR}")
