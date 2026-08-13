@@ -38,6 +38,7 @@ struct Options {
   std::string context_path;
   std::string backend_path;
   std::string system_path;
+  std::string rpcmem_path = "/usr/lib/libcdsprpc.so";
   bool verbose = false;
   uint64_t report_every = 0;
 };
@@ -68,6 +69,8 @@ Options parse_options(int argc, char** argv) {
       options.backend_path = value("--backend");
     } else if (arg == "--system") {
       options.system_path = value("--system");
+    } else if (arg == "--rpcmem") {
+      options.rpcmem_path = value("--rpcmem");
     } else if (arg == "--verbose") {
       options.verbose = true;
     } else if (arg == "--report-every") {
@@ -76,7 +79,8 @@ Options parse_options(int argc, char** argv) {
       std::fprintf(
           stderr,
           "usage: qnn_depth_runner --context FILE --backend libQnnHtp.so "
-          "--system libQnnSystem.so [--verbose] [--report-every N]\n");
+          "--system libQnnSystem.so [--rpcmem libcdsprpc.so] "
+          "[--verbose] [--report-every N]\n");
       std::exit(0);
     } else {
       fail("Unknown argument: " + arg);
@@ -114,6 +118,77 @@ class SharedLibrary {
  private:
   std::string path_;
   void* handle_ = nullptr;
+};
+
+class ScopedStdoutToStderr {
+ public:
+  ScopedStdoutToStderr() {
+    std::fflush(stdout);
+    saved_stdout_ = ::dup(STDOUT_FILENO);
+    if (saved_stdout_ < 0) {
+      fail("dup(stdout) failed before FastRPC initialization: " +
+           std::string(std::strerror(errno)));
+    }
+    if (::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+      const int error = errno;
+      ::close(saved_stdout_);
+      saved_stdout_ = -1;
+      fail("dup2(stderr, stdout) failed before FastRPC initialization: " +
+           std::string(std::strerror(error)));
+    }
+  }
+
+  ~ScopedStdoutToStderr() {
+    if (saved_stdout_ < 0) return;
+    std::fflush(stdout);
+    if (::dup2(saved_stdout_, STDOUT_FILENO) < 0) {
+      std::fprintf(stderr, "WARNING: failed to restore stdout: %s\n", std::strerror(errno));
+    }
+    ::close(saved_stdout_);
+  }
+
+  ScopedStdoutToStderr(const ScopedStdoutToStderr&) = delete;
+  ScopedStdoutToStderr& operator=(const ScopedStdoutToStderr&) = delete;
+
+ private:
+  int saved_stdout_ = -1;
+};
+
+class RpcMemoryRuntime {
+ public:
+  explicit RpcMemoryRuntime(const std::string& path)
+      : library_(path, true),
+        init_(library_.symbol<LifecycleFn>("rpcmem_init")),
+        deinit_(library_.symbol<LifecycleFn>("rpcmem_deinit")) {
+    {
+      ScopedStdoutToStderr redirect;
+      init_();
+    }
+    initialized_ = true;
+    std::fprintf(stderr, "FastRPC memory initialized: %s\n", path.c_str());
+  }
+
+  ~RpcMemoryRuntime() {
+    if (!initialized_) return;
+    try {
+      ScopedStdoutToStderr redirect;
+      deinit_();
+    } catch (const std::exception& exc) {
+      std::fprintf(stderr, "WARNING: FastRPC shutdown redirection failed: %s\n", exc.what());
+      deinit_();
+    }
+  }
+
+  RpcMemoryRuntime(const RpcMemoryRuntime&) = delete;
+  RpcMemoryRuntime& operator=(const RpcMemoryRuntime&) = delete;
+
+ private:
+  using LifecycleFn = void (*)();
+
+  SharedLibrary library_;
+  LifecycleFn init_ = nullptr;
+  LifecycleFn deinit_ = nullptr;
+  bool initialized_ = false;
 };
 
 std::vector<uint8_t> read_binary(const std::string& path) {
@@ -293,6 +368,9 @@ class QnnRunner {
         backend_library_(options.backend_path, true),
         system_library_(options.system_path),
         context_binary_(read_binary(options.context_path)) {
+    // qnn-net-run initializes the CDSP rpcmem layer before creating the HTP
+    // device. Keep that process-wide transport state alive for this runner.
+    rpc_memory_ = std::make_unique<RpcMemoryRuntime>(options.rpcmem_path);
     load_interfaces();
     initialize_runtime();
     load_context_once();
@@ -528,6 +606,7 @@ class QnnRunner {
   SharedLibrary backend_library_;
   SharedLibrary system_library_;
   std::vector<uint8_t> context_binary_;
+  std::unique_ptr<RpcMemoryRuntime> rpc_memory_;
   QNN_INTERFACE_VER_TYPE qnn_{};
   QNN_SYSTEM_INTERFACE_VER_TYPE system_{};
   Qnn_LogHandle_t log_ = nullptr;

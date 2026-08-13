@@ -125,6 +125,10 @@ The runner validates the context metadata before inference:
 - Output: `[1, 1, 518, 518]`, float32, 1,073,296 bytes.
 - Exactly one graph, one input, and one output.
 
+On embedded Linux, the runner initializes FastRPC once through
+`/usr/lib/libcdsprpc.so` before creating the HTP device. Set
+`SS_EDGEAI_RPCMEM_LIBRARY` only if the board provides that library elsewhere.
+
 Build natively on the AIBOX:
 
 ```bash

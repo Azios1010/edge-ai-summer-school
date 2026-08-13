@@ -66,6 +66,9 @@ class PersistentQnnDepthEstimator(BaseEstimator):
         dsp_lib = qairt / "lib" / "hexagon-v73" / "unsigned"
         backend_lib = target_lib / "libQnnHtp.so"
         system_lib = target_lib / "libQnnSystem.so"
+        rpcmem_lib = Path(
+            os.environ.get("SS_EDGEAI_RPCMEM_LIBRARY", "/usr/lib/libcdsprpc.so")
+        )
 
         if runner_command is None:
             runner = Path(runner_path) if runner_path else default_runner_path()
@@ -82,6 +85,8 @@ class PersistentQnnDepthEstimator(BaseEstimator):
                 str(backend_lib),
                 "--system",
                 str(system_lib),
+                "--rpcmem",
+                str(rpcmem_lib),
             ]
             if profile:
                 command.extend(["--verbose", "--report-every", "1"])
