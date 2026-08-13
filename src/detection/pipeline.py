@@ -10,6 +10,7 @@ from src.data.postprocess import postprocess
 from src.data.preprocess import preprocess
 from src.detection.announcements import announcement_text
 from src.detection.body_build import estimate_body_build
+from src.detection.distance import RelativeDepthCalibration
 from src.detection.fusion import annotate_detections, attach_center_depth
 from src.detection.tracking import IouTracker
 from src.detection.yolo11 import Detection, Yolo11QnnDetector
@@ -40,6 +41,7 @@ class DepthDetectionPipeline:
         backend: str,
         detector: Yolo11QnnDetector | None = None,
         body_build_enabled: bool = False,
+        distance_calibration: RelativeDepthCalibration | None = None,
         tracking_enabled: bool = True,
         parallel: bool = False,
         detection_interval: int = 3,
@@ -48,6 +50,7 @@ class DepthDetectionPipeline:
         self.backend = backend
         self.detector = detector
         self.body_build_enabled = body_build_enabled
+        self.distance_calibration = distance_calibration
         self.tracker = IouTracker() if tracking_enabled and detector else None
         self.parallel = parallel and detector is not None
         self.detection_interval = max(1, detection_interval)
@@ -89,7 +92,12 @@ class DepthDetectionPipeline:
 
         announceable: list[Detection] = []
         if self.detector is not None:
-            detections, _ = attach_center_depth(detections, raw_depth, frame_bgr.shape)
+            detections, _ = attach_center_depth(
+                detections,
+                raw_depth,
+                frame_bgr.shape,
+                calibration=self.distance_calibration,
+            )
             if self.body_build_enabled:
                 detections = [self._with_body_build(item, frame_bgr.shape) for item in detections]
             if self.tracker is not None and detection_fresh:

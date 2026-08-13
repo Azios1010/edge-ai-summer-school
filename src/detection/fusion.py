@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from src.detection.yolo11 import Detection
+from src.detection.distance import RelativeDepthCalibration
 
 
 def resize_depth_map(raw_depth: np.ndarray, frame_shape: tuple[int, ...]) -> np.ndarray:
@@ -22,8 +23,10 @@ def attach_center_depth(
     detections: Sequence[Detection],
     raw_depth: np.ndarray,
     frame_shape: tuple[int, ...],
+    *,
+    calibration: RelativeDepthCalibration | None = None,
 ) -> tuple[list[Detection], np.ndarray]:
-    """Attach exact center-pixel raw and frame-normalized relative depth."""
+    """Attach center-pixel depth and an optional locally calibrated estimate."""
     depth = resize_depth_map(raw_depth, frame_shape)
     finite = np.isfinite(depth)
     if finite.any():
@@ -45,6 +48,9 @@ def attach_center_depth(
             detection.with_updates(
                 relative_depth=value,
                 normalized_depth=float(np.clip(normalized, 0.0, 1.0)),
+                estimated_distance_m=(
+                    calibration.estimate_metres(value) if calibration is not None else None
+                ),
             )
         )
     return fused, depth
@@ -79,6 +85,11 @@ def annotate_detections(
     *,
     show_body_build: bool = False,
 ) -> np.ndarray:
+    body_labels = {
+        "slender-estimate": "frame: slim-ish",
+        "medium-estimate": "frame: balanced",
+        "broad-estimate": "frame: broad-ish",
+    }
     output = image_bgr.copy()
     height, width = output.shape[:2]
     for detection in detections:
@@ -94,14 +105,15 @@ def annotate_detections(
         cv2.circle(output, (center_x, center_y), 4, (255, 255, 255), -1)
 
         track = f" #{detection.track_id}" if detection.track_id is not None else ""
-        depth = (
-            f" d={detection.relative_depth:.3f}"
-            if detection.relative_depth is not None
-            else ""
-        )
+        if detection.estimated_distance_m is not None:
+            depth = f" ~{detection.estimated_distance_m:.1f}m"
+        elif detection.relative_depth is not None:
+            depth = f" rel={detection.relative_depth:.3f}"
+        else:
+            depth = ""
         label = f"{detection.class_name}{track} {detection.confidence:.2f}{depth}"
-        if show_body_build and detection.body_build:
-            label += f" | {detection.body_build}"
+        if show_body_build and detection.body_build in body_labels:
+            label += f" | {body_labels[detection.body_build]}"
 
         (text_w, text_h), baseline = cv2.getTextSize(
             label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1

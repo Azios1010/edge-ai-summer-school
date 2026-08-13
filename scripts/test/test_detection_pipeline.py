@@ -6,6 +6,7 @@ import numpy as np
 
 from src.detection.announcements import announcement_text, browser_speech_payload
 from src.detection.body_build import estimate_body_build
+from src.detection.distance import RelativeDepthCalibration
 from src.detection.fusion import attach_center_depth
 from src.detection.tracking import IouTracker
 from src.detection.yolo11 import (
@@ -97,6 +98,19 @@ class FusionAndEventsTest(unittest.TestCase):
         self.assertEqual(fused[0].relative_depth, 44.0)
         self.assertAlmostEqual(fused[0].normalized_depth, 44.0 / 99.0)
 
+    def test_attaches_a_bounded_locally_calibrated_distance(self):
+        depth = np.full((1, 1, 10, 10), 2.5, dtype=np.float32)
+        detection = Detection(0, "person", 0.9, (2.0, 2.0, 6.0, 6.0))
+        calibration = RelativeDepthCalibration.from_text("3.0:1.0, 2.0:3.0")
+        fused, _ = attach_center_depth(
+            [detection], depth, (10, 10, 3), calibration=calibration
+        )
+        self.assertAlmostEqual(fused[0].estimated_distance_m, 2.0)
+
+    def test_calibration_does_not_extrapolate(self):
+        calibration = RelativeDepthCalibration.from_text("3.0:1.0, 2.0:3.0")
+        self.assertIsNone(calibration.estimate_metres(1.0))
+
     def test_tracker_confirms_once_and_applies_cooldown(self):
         tracker = IouTracker(confirmation_hits=3, announcement_cooldown_seconds=10.0)
         detection = Detection(56, "chair", 0.9, (10, 10, 100, 100), 1.0, 0.8)
@@ -130,7 +144,28 @@ class FusionAndEventsTest(unittest.TestCase):
         self.assertIn("vùng gần", text)
         payload = browser_speech_payload(text)
         self.assertIn('"lang": "vi-VN"', payload)
-        self.assertIn("Phát hiện", payload)
+        self.assertIn("Đã phát hiện", payload)
+
+    def test_announcement_uses_calibrated_metres_when_available(self):
+        detection = Detection(
+            0,
+            "person",
+            0.9,
+            (100, 50, 250, 450),
+            estimated_distance_m=1.8,
+        )
+        self.assertIn("1 phẩy 8 mét", announcement_text([detection]))
+
+    def test_announcement_prioritizes_the_person_body_frame(self):
+        detection = Detection(
+            0,
+            "person",
+            0.9,
+            (100, 50, 250, 450),
+            body_build="slender-estimate",
+        )
+        text = announcement_text([detection], include_body_build=True)
+        self.assertIn("một người dáng mảnh", text)
 
 
 if __name__ == "__main__":

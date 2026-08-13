@@ -44,11 +44,15 @@ def announcement_text(
     phrases: list[str] = []
     for detection in detections[:2]:
         subject = VI_CLASS_NAMES.get(detection.class_name, detection.class_name)
-        phrase = f"Phát hiện {subject} ở vùng {depth_zone(detection.normalized_depth)}"
         if include_body_build and detection.class_name == "person":
             body_build_vi = VI_BODY_BUILD.get(detection.body_build or "")
             if body_build_vi:
-                phrase += f", {body_build_vi}"
+                subject = f"một người {body_build_vi}"
+        if detection.estimated_distance_m is not None:
+            metres = f"{detection.estimated_distance_m:.1f}".replace(".", " phẩy ")
+            phrase = f"Đã phát hiện {subject}, cách khoảng {metres} mét"
+        else:
+            phrase = f"Đã phát hiện {subject} ở vùng {depth_zone(detection.normalized_depth)}"
         phrases.append(phrase + ".")
     return " ".join(phrases)
 

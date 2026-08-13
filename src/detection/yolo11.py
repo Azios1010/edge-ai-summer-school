@@ -77,6 +77,7 @@ class Detection:
     box: tuple[float, float, float, float]
     relative_depth: float | None = None
     normalized_depth: float | None = None
+    estimated_distance_m: float | None = None
     track_id: int | None = None
     body_build: str | None = None
     body_build_confidence: float | None = None

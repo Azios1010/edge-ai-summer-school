@@ -497,18 +497,35 @@ bottle, cup, book, clock, vase, refrigerator, microwave, oven, sink
 Mỗi detection hiển thị:
 
 ```text
-class #track_id confidence d=relative_depth
+class #track_id confidence rel=relative_depth
 ```
 
 Ví dụ:
 
 ```text
-person #2 0.91 d=3.624
-chair #5 0.78 d=4.210
+person #2 0.91 rel=3.624
+chair #5 0.78 rel=4.210
 ```
 
-`d` được lấy từ đúng pixel ở tâm bounding box trên raw depth map đã resize về
+`rel` được lấy từ đúng pixel ở tâm bounding box trên raw depth map đã resize về
 kích thước frame.
+
+### Khoảng cách ước lượng theo mét (tùy chọn)
+
+Model Depth Anything V2 đang deploy là relative-depth, do đó **không** được tự
+nhân `rel` với một hằng số để ra mét. Để demo khoảng cách gần đúng với đúng
+camera và góc đặt hiện tại, đo bằng thước tối thiểu hai mốc rồi đặt biến môi
+trường trước khi khởi động Gradio:
+
+```bash
+# Định dạng: raw relative depth : khoảng cách đo thực tế (m)
+export SS_EDGEAI_DISTANCE_CALIBRATION='3.82:1.0, 2.47:2.0, 1.61:3.0'
+```
+
+Lấy các số raw bằng nhãn `rel=...` khi chưa đặt biến này. Khi calibration hợp
+lệ, nhãn chuyển sang ví dụ `~1.8m`; dấu `~` nghĩa là ước lượng nội suy cục bộ.
+Ngoài khoảng giá trị đã đo, hệ thống quay về `rel=...` thay vì ngoại suy bừa.
+Calibration phải làm lại nếu thay camera, độ cao/góc camera hoặc bối cảnh demo.
 
 ### Thông báo qua loa
 
@@ -522,7 +539,9 @@ loa vật lý của AIBOX.
 
 ### Ước lượng vóc dáng
 
-Tính năng này mặc định tắt. Đây chỉ là heuristic hình ảnh thô, không phải model
+Tính năng này mặc định tắt. Bật **Ước lượng vóc dáng (thử nghiệm)** để hiển thị
+`frame: slim-ish`, `frame: balanced` hoặc `frame: broad-ish` bên cạnh khung
+người. Đây chỉ là heuristic hình ảnh thô, không phải model
 đo BMI hoặc tình trạng sức khỏe. Hệ thống trả `unknown` khi người:
 
 - Bị cắt khỏi frame.

@@ -218,3 +218,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 docs/
+!docs/
+!docs/depth_resolution_optimization_plan.md
+!docs/ss_edgeai_learning_guide.md

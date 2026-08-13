@@ -12,6 +12,7 @@ import numpy as np
 
 from src.core import config
 from src.detection.announcements import browser_speech_payload
+from src.detection.distance import RelativeDepthCalibration
 from src.detection.pipeline import DepthDetectionPipeline
 from src.detection.yolo11 import Yolo11QnnDetector
 from src.models import create_estimator
@@ -87,11 +88,13 @@ def create_pipeline(
 ) -> DepthDetectionPipeline:
     depth_model = init_estimator(backend)
     yolo = init_detector(confidence_threshold) if detection_enabled else None
+    calibration = RelativeDepthCalibration.from_text(config.DISTANCE_CALIBRATION)
     return DepthDetectionPipeline(
         depth_model,
         backend=backend,
         detector=yolo,
         body_build_enabled=body_build_enabled,
+        distance_calibration=calibration,
         tracking_enabled=detection_enabled,
         parallel=parallel,
         detection_interval=config.YOLO_FRAME_INTERVAL,

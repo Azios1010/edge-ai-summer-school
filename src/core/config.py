@@ -25,6 +25,11 @@ YOLO_IOU_THRESHOLD = 0.50
 YOLO_MAX_DETECTIONS = 50
 YOLO_FRAME_INTERVAL = 3
 
+# Optional local calibration for an *approximate* metre label. It has no
+# default because the deployed Depth Anything model is relative-depth only.
+# Example: "3.82:1.0, 2.47:2.0, 1.61:3.0" (raw relative depth : tape-measured m)
+DISTANCE_CALIBRATION = os.environ.get("SS_EDGEAI_DISTANCE_CALIBRATION", "").strip()
+
 # Data paths
 INPUT_DIR = os.path.join(ROOT_DIR, "data", "input")
 OUTPUT_DIR = os.path.join(ROOT_DIR, "data", "output")
