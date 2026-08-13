@@ -30,8 +30,13 @@ def default_runner_path() -> Path:
     return project_root / "build" / "qnn_depth_runner" / "qnn_depth_runner"
 
 
-class PersistentQnnDepthEstimator(BaseEstimator):
-    """One long-lived native QNN process with fixed-size binary pipe I/O."""
+class PersistentQnnTensorEstimator(BaseEstimator):
+    """One long-lived QNN process using float32 IPC for one-input/one-output graphs.
+
+    The native runner converts float32 IPC tensors to and from the QNN tensor
+    datatype described by the context metadata. This keeps Python independent
+    of activation quantization while preserving one loaded HTP context.
+    """
 
     def __init__(
         self,
@@ -43,12 +48,30 @@ class PersistentQnnDepthEstimator(BaseEstimator):
         inference_timeout_s: float = 10.0,
         profile: bool = False,
         runner_command: Sequence[str] | None = None,
+        input_shape: tuple[int, ...] = INPUT_SHAPE,
+        output_shape: tuple[int, ...] = OUTPUT_SHAPE,
+        backend_name: str = "NPU (Persistent QNN HTP)",
+        input_dtype=np.float32,
+        output_dtype=np.float32,
+        raw_io: bool = False,
     ):
         super().__init__()
         self.backend = "npu"
-        self.active_backend = "NPU (Persistent QNN HTP)"
+        self.active_backend = backend_name
         self.last_timing: dict[str, float | None] = {}
         self._context_path = Path(context_bin_path)
+        self._input_shape = tuple(input_shape)
+        self._output_shape = tuple(output_shape)
+        self._input_dtype = np.dtype(input_dtype)
+        self._output_dtype = np.dtype(output_dtype)
+        self._raw_io = raw_io
+        if not raw_io and (
+            self._input_dtype != np.dtype(np.float32)
+            or self._output_dtype != np.dtype(np.float32)
+        ):
+            raise ValueError("Non-float IPC dtypes require raw_io=True")
+        self._input_bytes = int(np.prod(self._input_shape)) * self._input_dtype.itemsize
+        self._output_bytes = int(np.prod(self._output_shape)) * self._output_dtype.itemsize
         self._inference_timeout_s = inference_timeout_s
         self._profile = profile
         self._closed = False
@@ -85,6 +108,17 @@ class PersistentQnnDepthEstimator(BaseEstimator):
             ]
             if profile:
                 command.extend(["--verbose", "--report-every", "1"])
+            if self._input_shape != INPUT_SHAPE or self._output_shape != OUTPUT_SHAPE:
+                command.extend(
+                    [
+                        "--input-elements",
+                        str(int(np.prod(self._input_shape))),
+                        "--output-elements",
+                        str(int(np.prod(self._output_shape))),
+                    ]
+                )
+            if raw_io:
+                command.append("--raw-io")
         else:
             command = list(runner_command)
 
@@ -184,7 +218,7 @@ class PersistentQnnDepthEstimator(BaseEstimator):
         assert self._process.stdout is not None
         while True:
             try:
-                output = self._read_exact(self._process.stdout, OUTPUT_BYTES)
+                output = self._read_exact(self._process.stdout, self._output_bytes)
             except BaseException as exc:
                 try:
                     self._outputs.put_nowait(exc)
@@ -228,15 +262,21 @@ class PersistentQnnDepthEstimator(BaseEstimator):
     def predict(self, input_tensor: np.ndarray) -> np.ndarray:
         if not isinstance(input_tensor, np.ndarray):
             raise TypeError("input_tensor must be a numpy.ndarray")
-        if input_tensor.dtype != np.float32:
-            raise TypeError(f"input_tensor dtype must be float32, got {input_tensor.dtype}")
-        if input_tensor.shape != INPUT_SHAPE:
-            raise ValueError(f"input_tensor shape must be {INPUT_SHAPE}, got {input_tensor.shape}")
+        if input_tensor.dtype != self._input_dtype:
+            raise TypeError(
+                f"input_tensor dtype must be {self._input_dtype}, got {input_tensor.dtype}"
+            )
+        if input_tensor.shape != self._input_shape:
+            raise ValueError(
+                f"input_tensor shape must be {self._input_shape}, got {input_tensor.shape}"
+            )
 
         contiguous = np.ascontiguousarray(input_tensor)
         payload = memoryview(contiguous).cast("B")
-        if len(payload) != INPUT_BYTES:
-            raise ValueError(f"input tensor must contain {INPUT_BYTES} bytes, got {len(payload)}")
+        if len(payload) != self._input_bytes:
+            raise ValueError(
+                f"input tensor must contain {self._input_bytes} bytes, got {len(payload)}"
+            )
 
         with self._predict_lock:
             self._ensure_alive()
@@ -262,9 +302,9 @@ class PersistentQnnDepthEstimator(BaseEstimator):
             if isinstance(result, BaseException):
                 self._ensure_alive()
                 raise PersistentQnnError(f"Failed reading QNN output: {result}") from result
-            if len(result) != OUTPUT_BYTES:
+            if len(result) != self._output_bytes:
                 raise PersistentQnnError(
-                    f"Invalid QNN output size: expected {OUTPUT_BYTES}, got {len(result)}"
+                    f"Invalid QNN output size: expected {self._output_bytes}, got {len(result)}"
                 )
 
             qnn_ms = None
@@ -280,7 +320,9 @@ class PersistentQnnDepthEstimator(BaseEstimator):
                 "inference_wait_ms": read_ms,
                 "qnn_execute_ms": qnn_ms,
             }
-            return np.frombuffer(result, dtype=np.float32).copy().reshape(OUTPUT_SHAPE)
+            return np.frombuffer(result, dtype=self._output_dtype).copy().reshape(
+                self._output_shape
+            )
 
     def close(self) -> None:
         if self._closed:
@@ -321,3 +363,13 @@ class PersistentQnnDepthEstimator(BaseEstimator):
             self.close()
         except Exception:
             pass
+
+
+class PersistentQnnDepthEstimator(PersistentQnnTensorEstimator):
+    """Persistent QNN tensor estimator specialized for Depth Anything V2."""
+
+    def __init__(self, context_bin_path: str, *args, **kwargs):
+        kwargs.setdefault("input_shape", INPUT_SHAPE)
+        kwargs.setdefault("output_shape", OUTPUT_SHAPE)
+        kwargs.setdefault("backend_name", "NPU (Persistent QNN HTP)")
+        super().__init__(context_bin_path, *args, **kwargs)

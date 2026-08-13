@@ -189,3 +189,94 @@ time. A normal profiled frame reports preprocess, IPC write/read, native QNN
 execute, postprocess, total latency, FPS, capture age, and discarded camera
 frames. If persistent initialization and every other NPU backend fail, an
 explicit NPU request raises an error; it does not silently run on CPU.
+
+## YOLO11n Indoor Detection + Relative Depth
+
+The Gradio demo can also load the bundled YOLO11n W8A16 QNN context and run it
+alongside Depth Anything V2. Both HTP contexts remain loaded in persistent
+native processes. The shared runner supports float32 IPC for Depth and native
+`uint16` IPC for the quantized YOLO context, avoiding per-element conversion in
+the C++ process.
+
+The default detector keeps these common indoor COCO classes:
+
+```text
+person, chair, dining table, couch, bed, tv, laptop, cell phone,
+bottle, cup, book, clock, vase, refrigerator, microwave, oven, sink
+```
+
+Each accepted box is mapped back through the YOLO letterbox transform. Its
+center pixel is then sampled from the resized raw Depth Anything output. Labels
+shown as `d=...` are relative depth values, not meters.
+
+Build the updated generic persistent runner on the AIBOX:
+
+```bash
+cd /root/SS-edgeAI
+QAIRT_ROOT=/opt/qairt-2.45 \
+QNN_INCLUDE_DIR=/root/qairt-2.45-sdk/include/QNN \
+bash scripts/build_qnn_runner.sh
+```
+
+Validate three executions of both persistent contexts on one camera frame:
+
+```bash
+cd /root/SS-edgeAI
+/data/local/tmp/yolo-gradio-venv/bin/python -m scripts.validate_depth_yolo \
+  --camera 2 \
+  --confidence 0.45 \
+  --warmup 4 \
+  --runs 30 \
+  --detection-interval 3
+```
+
+The validation image is written to:
+
+```text
+data/output/depth_yolo_validation.jpg
+```
+
+Start the combined Gradio UI:
+
+```bash
+cd /root/SS-edgeAI
+/data/local/tmp/yolo-gradio-venv/bin/python -u -m src.ui.demo_app \
+  --backend npu \
+  --camera 2 \
+  --port 7860
+```
+
+Forward the UI from Windows PowerShell:
+
+```powershell
+.\platform-tools\adb.exe forward tcp:17860 tcp:7860
+```
+
+Open `http://127.0.0.1:17860`, then select the desired options and press
+**Start AI Box Camera Stream**.
+
+- YOLO detection is enabled by default.
+- Browser speech is opt-in and uses the browser's Vietnamese speech synthesis;
+  it does not block inference.
+- Tracking requires repeated observations and applies a cooldown so an object
+  is not announced on every frame.
+- Live mode prioritizes every Depth frame and runs YOLO in a latest-result
+  worker every three frames. The UI reuses the most recent boxes rather than
+  blocking every frame on both HTP graphs.
+- Body-build estimation is opt-in, conservative, and normally returns
+  `unknown` for clipped, seated, small, or unsuitable person boxes. It is only
+  an appearance estimate and must not be interpreted as BMI, weight, obesity,
+  or a medical assessment.
+
+Measured on the current AIBOX camera pipeline (30 runs after warmup):
+
+```text
+Previous sequential Depth + YOLO: 8.4-9.4 FPS
+Same-frame parallel execution: 10.57 FPS
+Latest-result scheduling, interval 2: 11.29 FPS
+Latest-result scheduling, interval 3: 11.60 FPS
+```
+
+The exact number varies with the scene, camera exposure, logging, and HTP
+scheduling. YOLO HTP execution is approximately 5.5 ms when it does not wait
+behind the Depth graph.

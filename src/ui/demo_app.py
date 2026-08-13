@@ -11,46 +11,49 @@ import gradio as gr
 import numpy as np
 
 from src.core import config
-from src.data.postprocess import postprocess
-from src.data.preprocess import preprocess
+from src.detection.announcements import browser_speech_payload
+from src.detection.pipeline import DepthDetectionPipeline
+from src.detection.yolo11 import Yolo11QnnDetector
 from src.models import create_estimator
 from src.utils.benchmark import run_benchmark
 from src.utils.camera import CameraStream
-from src.utils.visualize import create_live_display, create_sidebyside
 
 
 _DISPLAY_W, _DISPLAY_H = 640, 360
 
 estimator = None
+detector = None
 _estimator_lock = threading.Lock()
+_detector_lock = threading.Lock()
 _box_camera_stop = threading.Event()
 _box_camera_source = 2
 
 
-def close_estimator() -> None:
-    """Stop streaming and release the persistent native runner."""
-    global estimator
+def close_models() -> None:
+    """Stop streaming and release both persistent native QNN runners."""
+    global estimator, detector
     _box_camera_stop.set()
     with _estimator_lock:
-        current, estimator = estimator, None
-    close = getattr(current, "close", None)
-    if callable(close):
-        close()
+        current_estimator, estimator = estimator, None
+    with _detector_lock:
+        current_detector, detector = detector, None
+    for current in (current_detector, current_estimator):
+        close = getattr(current, "close", None)
+        if callable(close):
+            close()
 
 
-atexit.register(close_estimator)
+atexit.register(close_models)
 
 
 def init_estimator(backend: str):
-    """Return one estimator for the selected backend, replacing it only on a switch."""
+    """Reuse the current depth estimator, replacing it only on a backend switch."""
     global estimator
     requested = "npu" if backend == "qnn" else backend
     with _estimator_lock:
         if estimator is not None and getattr(estimator, "backend", None) == requested:
             return estimator
-
-        previous = estimator
-        estimator = None
+        previous, estimator = estimator, None
         close = getattr(previous, "close", None)
         if callable(close):
             close()
@@ -58,22 +61,89 @@ def init_estimator(backend: str):
         return estimator
 
 
-def process_image(image: np.ndarray, backend: str) -> np.ndarray | None:
-    if image is None:
+def init_detector(confidence_threshold: float):
+    """Reuse one persistent YOLO11n QNN context and update its threshold."""
+    global detector
+    with _detector_lock:
+        if detector is None:
+            detector = Yolo11QnnDetector(
+                config.YOLO_QNN_CONTEXT_PATH,
+                confidence_threshold=confidence_threshold,
+                iou_threshold=config.YOLO_IOU_THRESHOLD,
+                max_detections=config.YOLO_MAX_DETECTIONS,
+            )
+        else:
+            detector.confidence_threshold = confidence_threshold
+        return detector
+
+
+def create_pipeline(
+    backend: str,
+    detection_enabled: bool,
+    body_build_enabled: bool,
+    confidence_threshold: float,
+    *,
+    parallel: bool = False,
+) -> DepthDetectionPipeline:
+    depth_model = init_estimator(backend)
+    yolo = init_detector(confidence_threshold) if detection_enabled else None
+    return DepthDetectionPipeline(
+        depth_model,
+        backend=backend,
+        detector=yolo,
+        body_build_enabled=body_build_enabled,
+        tracking_enabled=detection_enabled,
+        parallel=parallel,
+        detection_interval=config.YOLO_FRAME_INTERVAL,
+    )
+
+
+def process_image(
+    image_rgb: np.ndarray,
+    backend: str,
+    detection_enabled: bool,
+    body_build_enabled: bool,
+    confidence_threshold: float,
+) -> np.ndarray | None:
+    if image_rgb is None:
         return None
-    model = init_estimator(backend)
-    input_tensor, original_size = preprocess(image_rgb=image, backend=backend)
-    raw_depth = model.predict(input_tensor)
-    _, depth_color_bgr = postprocess(raw_depth, original_size)
-    depth_rgb = cv2.cvtColor(depth_color_bgr, cv2.COLOR_BGR2RGB)
-    return create_sidebyside(image, depth_rgb)
+    frame_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+    frame_bgr = cv2.resize(
+        frame_bgr, (_DISPLAY_W, _DISPLAY_H), interpolation=cv2.INTER_LINEAR
+    )
+    pipeline = create_pipeline(
+        backend,
+        detection_enabled,
+        body_build_enabled,
+        confidence_threshold,
+    )
+    result = pipeline.process(frame_bgr)
+    return cv2.cvtColor(result.display_bgr, cv2.COLOR_BGR2RGB)
 
 
-def start_box_camera(backend: str):
-    """Stream newest /dev/video frame through one persistent QNN estimator."""
+def start_box_camera(
+    backend: str,
+    detection_enabled: bool,
+    body_build_enabled: bool,
+    speech_enabled: bool,
+    confidence_threshold: float,
+):
+    """Stream newest /dev/video frame through persistent QNN models."""
     _box_camera_stop.clear()
-    model = init_estimator(backend)
-    yield None, f"Đang mở `/dev/video{_box_camera_source}`…"
+    try:
+        pipeline = create_pipeline(
+            backend,
+            detection_enabled,
+            body_build_enabled,
+            confidence_threshold,
+            parallel=True,
+        )
+    except Exception as exc:
+        yield None, f"**Lỗi khởi tạo model:** `{exc}`", ""
+        return
+
+    mode = "Depth + YOLO11n" if detection_enabled else "Depth only"
+    yield None, f"Đang mở `/dev/video{_box_camera_source}` — {mode}…", ""
 
     camera = CameraStream(source=_box_camera_source)
     last_sequence = -1
@@ -87,7 +157,7 @@ def start_box_camera(backend: str):
                 if time.monotonic() >= startup_deadline:
                     yield None, (
                         f"Không đọc được frame từ `/dev/video{_box_camera_source}`."
-                    )
+                    ), ""
                     return
                 time.sleep(0.01)
                 continue
@@ -96,81 +166,70 @@ def start_box_camera(backend: str):
             last_sequence = sequence
             started_at = time.perf_counter()
             capture_age_ms = (started_at - captured_at) * 1000.0
-
             frame_display = cv2.resize(
                 frame_bgr,
                 (_DISPLAY_W, _DISPLAY_H),
                 interpolation=cv2.INTER_LINEAR,
             )
-            input_tensor, original_size = preprocess(
-                image_bgr=frame_display, backend=backend
-            )
-            raw_depth = model.predict(input_tensor)
-            _, depth_color_bgr = postprocess(raw_depth, original_size)
-
-            elapsed_s = time.perf_counter() - started_at
-            fps = 1.0 / elapsed_s if elapsed_s > 0 else 0.0
-            side_by_side = create_live_display(
-                frame_display, depth_color_bgr, fps, model.active_backend
+            result = pipeline.process(frame_display)
+            detection_text = (
+                f" · YOLO {result.detection_ms:.1f} ms · objects {len(result.detections)}"
+                if detection_enabled
+                else ""
             )
             status = (
-                f"**Đang chạy** — `{model.active_backend}` · "
-                f"{fps:.2f} FPS · frame age {capture_age_ms:.1f} ms · "
+                f"**Đang chạy** — {result.fps:.2f} FPS · "
+                f"Depth {result.depth_ms:.1f} ms{detection_text} · "
+                f"total {result.total_ms:.1f} ms · frame age {capture_age_ms:.1f} ms · "
                 f"dropped {dropped}"
             )
-            yield cv2.cvtColor(side_by_side, cv2.COLOR_BGR2RGB), status
+            speech = (
+                browser_speech_payload(result.announcement)
+                if speech_enabled and result.announcement
+                else ""
+            )
+            yield (
+                cv2.cvtColor(result.display_bgr, cv2.COLOR_BGR2RGB),
+                status,
+                speech,
+            )
     except GeneratorExit:
         raise
     except Exception as exc:
         print(f"AI Box camera stream failed: {exc}", flush=True)
-        yield None, f"**Lỗi camera:** `{exc}`"
+        yield None, f"**Lỗi camera/pipeline:** `{exc}`", ""
     finally:
         camera.release()
+        pipeline.close()
         _box_camera_stop.set()
 
 
-def stop_box_camera() -> str:
+def stop_box_camera() -> tuple[str, str]:
     _box_camera_stop.set()
-    return "Đã dừng camera."
+    return "Đã dừng camera.", ""
 
 
-def process_camera_frame(frame: np.ndarray, backend: str) -> np.ndarray | None:
-    if frame is None:
+def process_camera_frame(
+    frame_rgb: np.ndarray,
+    backend: str,
+    detection_enabled: bool,
+    body_build_enabled: bool,
+    confidence_threshold: float,
+) -> np.ndarray | None:
+    if frame_rgb is None:
         return None
-    started_at = time.perf_counter()
-    model = init_estimator(backend)
-
-    frame_resized = cv2.resize(
-        frame, (_DISPLAY_W, _DISPLAY_H), interpolation=cv2.INTER_LINEAR
+    frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+    frame_bgr = cv2.resize(
+        frame_bgr, (_DISPLAY_W, _DISPLAY_H), interpolation=cv2.INTER_LINEAR
     )
-    input_tensor, original_size = preprocess(image_rgb=frame_resized, backend=backend)
-    raw_depth = model.predict(input_tensor)
-    _, depth_color_bgr = postprocess(raw_depth, original_size)
-    depth_rgb = cv2.cvtColor(depth_color_bgr, cv2.COLOR_BGR2RGB)
-    result = create_sidebyside(frame_resized, depth_rgb)
-
-    elapsed_s = time.perf_counter() - started_at
-    fps = 1.0 / elapsed_s if elapsed_s > 0 else 0.0
-    cv2.rectangle(result, (5, 45), (480, 105), (0, 0, 0), -1)
-    cv2.putText(
-        result,
-        f"FPS: {fps:.1f}",
-        (10, 70),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (0, 255, 0),
-        2,
+    pipeline = create_pipeline(
+        backend,
+        detection_enabled,
+        body_build_enabled,
+        confidence_threshold,
     )
-    cv2.putText(
-        result,
-        f"Backend: {model.active_backend}",
-        (10, 95),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.6,
-        (0, 255, 0),
-        2,
-    )
-    return result
+    result = pipeline.process(frame_bgr)
+    return cv2.cvtColor(result.display_bgr, cv2.COLOR_BGR2RGB)
 
 
 def run_bench(backend: str) -> str:
@@ -190,37 +249,85 @@ def run_bench(backend: str) -> str:
 """
 
 
+_BROWSER_SPEECH_JS = """
+(payload) => {
+  if (!payload) return;
+  try {
+    const event = JSON.parse(payload);
+    if (!event.text || !("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(event.text);
+    utterance.lang = event.lang || "vi-VN";
+    utterance.rate = 1.0;
+    window.speechSynthesis.speak(utterance);
+  } catch (error) {
+    console.error("EdgeDepth speech error", error);
+  }
+}
+"""
+
+
 def create_demo():
-    with gr.Blocks(title="EdgeDepth Prototype") as demo:
-        gr.Markdown("# Depth Anything V2 Small — Persistent QNN HTP Demo")
-        backend_radio = gr.Radio(
-            ["cpu", "npu"], value="npu", label="Inference Backend"
+    with gr.Blocks(title="EdgeDepth + YOLO11n") as demo:
+        gr.Markdown("# Depth Anything V2 + YOLO11n — Persistent QNN HTP Demo")
+        with gr.Row():
+            backend_radio = gr.Radio(
+                ["cpu", "npu"], value="npu", label="Depth inference backend"
+            )
+            detection_enabled = gr.Checkbox(
+                value=True, label="YOLO11n indoor detection"
+            )
+            body_build_enabled = gr.Checkbox(
+                value=False,
+                label="Ước lượng vóc dáng (thử nghiệm)",
+            )
+            speech_enabled = gr.Checkbox(
+                value=False, label="Đọc thông báo bằng loa trình duyệt"
+            )
+        confidence_threshold = gr.Slider(
+            minimum=0.10,
+            maximum=0.90,
+            value=config.YOLO_CONFIDENCE_THRESHOLD,
+            step=0.05,
+            label="YOLO confidence threshold",
+        )
+        gr.Markdown(
+            "Depth hiển thị là **relative depth**, chưa phải mét. "
+            "Ước lượng vóc dáng chỉ là mô tả hình ảnh thô, không phải BMI hay chẩn đoán sức khỏe."
         )
 
         with gr.Tabs():
             with gr.TabItem("Image"):
                 with gr.Row():
-                    image_input = gr.Image(label="Input Image")
-                    image_output = gr.Image(label="Output (RGB | Depth)")
-                image_button = gr.Button("Process Image")
+                    image_input = gr.Image(label="Input image")
+                    image_output = gr.Image(label="RGB | Depth + detections")
+                image_button = gr.Button("Process image")
                 image_button.click(
                     fn=process_image,
-                    inputs=[image_input, backend_radio],
+                    inputs=[
+                        image_input,
+                        backend_radio,
+                        detection_enabled,
+                        body_build_enabled,
+                        confidence_threshold,
+                    ],
                     outputs=image_output,
                 )
 
             with gr.TabItem("Camera"):
-                gr.Markdown("### Real-time Camera Depth Estimation")
+                gr.Markdown("### Real-time camera depth and indoor-object detection")
                 with gr.Tabs():
-                    with gr.TabItem("AI Box Camera (Hardware Stream)"):
+                    with gr.TabItem("AI Box Camera"):
                         gr.Markdown(
-                            "Camera gắn trực tiếp với AI Box (`/dev/video2`), "
-                            "xử lý bằng persistent QNN HTP."
+                            "Camera gắn trực tiếp với AI Box; Depth và YOLO chạy bằng "
+                            "persistent QNN HTP contexts."
                         )
                         box_camera_output = gr.Image(
-                            label="AI Box Stream (RGB | Depth)", streaming=True
+                            label="AI Box stream (RGB | Depth + detections)",
+                            streaming=True,
                         )
                         box_camera_status = gr.Markdown("Camera đang dừng.")
+                        speech_payload = gr.Textbox(visible=False)
                         with gr.Row():
                             start_button = gr.Button(
                                 "Start AI Box Camera Stream", variant="primary"
@@ -229,33 +336,55 @@ def create_demo():
 
                         camera_event = start_button.click(
                             fn=start_box_camera,
-                            inputs=backend_radio,
-                            outputs=[box_camera_output, box_camera_status],
+                            inputs=[
+                                backend_radio,
+                                detection_enabled,
+                                body_build_enabled,
+                                speech_enabled,
+                                confidence_threshold,
+                            ],
+                            outputs=[
+                                box_camera_output,
+                                box_camera_status,
+                                speech_payload,
+                            ],
                             concurrency_limit=1,
                             concurrency_id="ai_box_camera",
                         )
                         stop_button.click(
                             fn=stop_box_camera,
-                            outputs=box_camera_status,
+                            outputs=[box_camera_status, speech_payload],
                             queue=False,
                             cancels=[camera_event],
                         )
+                        speech_payload.change(
+                            fn=None,
+                            inputs=speech_payload,
+                            js=_BROWSER_SPEECH_JS,
+                            queue=False,
+                        )
 
-                    with gr.TabItem("Laptop Webcam (Client Browser)"):
-                        gr.Markdown("Real-time depth từ webcam của trình duyệt laptop.")
+                    with gr.TabItem("Laptop Webcam"):
+                        gr.Markdown("Camera do trình duyệt laptop cung cấp.")
                         camera_input = gr.Image(
                             sources=["webcam"], streaming=True, label="Webcam"
                         )
-                        camera_output = gr.Image(label="Real-time Output")
+                        camera_output = gr.Image(label="Real-time output")
                         camera_input.stream(
                             fn=process_camera_frame,
-                            inputs=[camera_input, backend_radio],
+                            inputs=[
+                                camera_input,
+                                backend_radio,
+                                detection_enabled,
+                                body_build_enabled,
+                                confidence_threshold,
+                            ],
                             outputs=camera_output,
                             concurrency_limit=1,
                         )
 
             with gr.TabItem("Benchmark"):
-                benchmark_button = gr.Button("Run Benchmark")
+                benchmark_button = gr.Button("Run Depth Benchmark")
                 benchmark_output = gr.Markdown("Results will appear here.")
                 benchmark_button.click(
                     fn=run_bench,
@@ -287,7 +416,7 @@ def main() -> None:
             show_error=True,
         )
     finally:
-        close_estimator()
+        close_models()
 
 
 if __name__ == "__main__":

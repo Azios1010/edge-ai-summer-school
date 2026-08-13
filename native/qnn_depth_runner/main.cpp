@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <algorithm>
+#include <cmath>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -27,8 +30,6 @@ namespace {
 
 constexpr size_t kInputElements = 1ULL * 518 * 518 * 3;
 constexpr size_t kOutputElements = 1ULL * 1 * 518 * 518;
-constexpr size_t kInputBytes = kInputElements * sizeof(float);
-constexpr size_t kOutputBytes = kOutputElements * sizeof(float);
 
 using QnnInterfaceGetProvidersFn = Qnn_ErrorHandle_t (*)(const QnnInterface_t***, uint32_t*);
 using QnnSystemInterfaceGetProvidersFn =
@@ -38,6 +39,9 @@ struct Options {
   std::string context_path;
   std::string backend_path;
   std::string system_path;
+  size_t input_elements = kInputElements;
+  size_t output_elements = kOutputElements;
+  bool raw_io = false;
   bool verbose = false;
   uint64_t report_every = 0;
 };
@@ -68,6 +72,12 @@ Options parse_options(int argc, char** argv) {
       options.backend_path = value("--backend");
     } else if (arg == "--system") {
       options.system_path = value("--system");
+    } else if (arg == "--input-elements") {
+      options.input_elements = std::stoull(value("--input-elements"));
+    } else if (arg == "--output-elements") {
+      options.output_elements = std::stoull(value("--output-elements"));
+    } else if (arg == "--raw-io") {
+      options.raw_io = true;
     } else if (arg == "--verbose") {
       options.verbose = true;
     } else if (arg == "--report-every") {
@@ -76,7 +86,10 @@ Options parse_options(int argc, char** argv) {
       std::fprintf(
           stderr,
           "usage: qnn_depth_runner --context FILE --backend libQnnHtp.so "
-          "--system libQnnSystem.so [--verbose] [--report-every N]\n");
+          "--system libQnnSystem.so [--input-elements N] [--output-elements N] [--raw-io] "
+          "[--verbose] [--report-every N]\n"
+          "The default stdin/stdout protocol is float32 with metadata-driven "
+          "conversion. --raw-io transfers native tensor bytes unchanged.\n");
       std::exit(0);
     } else {
       fail("Unknown argument: " + arg);
@@ -84,6 +97,9 @@ Options parse_options(int argc, char** argv) {
   }
   if (options.context_path.empty() || options.backend_path.empty() || options.system_path.empty()) {
     fail("--context, --backend and --system are required");
+  }
+  if (options.input_elements == 0 || options.output_elements == 0) {
+    fail("--input-elements and --output-elements must be positive");
   }
   return options;
 }
@@ -174,6 +190,7 @@ GraphMetadataView graph_view(const QnnSystemContext_GraphInfo_t& graph) {
 struct TensorFields {
   const char* name;
   Qnn_DataType_t data_type;
+  Qnn_QuantizeParams_t quantize_params;
   uint32_t rank;
   const uint32_t* dimensions;
 };
@@ -181,9 +198,11 @@ struct TensorFields {
 TensorFields tensor_fields(const Qnn_Tensor_t& tensor) {
   switch (tensor.version) {
     case QNN_TENSOR_VERSION_1:
-      return {tensor.v1.name, tensor.v1.dataType, tensor.v1.rank, tensor.v1.dimensions};
+      return {tensor.v1.name, tensor.v1.dataType, tensor.v1.quantizeParams,
+              tensor.v1.rank, tensor.v1.dimensions};
     case QNN_TENSOR_VERSION_2:
-      return {tensor.v2.name, tensor.v2.dataType, tensor.v2.rank, tensor.v2.dimensions};
+      return {tensor.v2.name, tensor.v2.dataType, tensor.v2.quantizeParams,
+              tensor.v2.rank, tensor.v2.dimensions};
     default:
       fail("Unsupported QNN tensor version: " + std::to_string(static_cast<int>(tensor.version)));
   }
@@ -192,9 +211,11 @@ TensorFields tensor_fields(const Qnn_Tensor_t& tensor) {
 class TensorBinding {
  public:
   explicit TensorBinding(const Qnn_Tensor_t& source, size_t required_elements)
-      : tensor_(source), data_(required_elements) {
+      : tensor_(source), elements_(required_elements) {
     const TensorFields fields = tensor_fields(source);
     name_ = fields.name ? fields.name : "";
+    data_type_ = fields.data_type;
+    quantize_params_ = fields.quantize_params;
     dimensions_.assign(fields.dimensions, fields.dimensions + fields.rank);
     uint64_t elements = 1;
     for (uint32_t dimension : dimensions_) elements *= dimension;
@@ -202,19 +223,147 @@ class TensorBinding {
       fail("Tensor " + name_ + " element count mismatch: metadata=" + std::to_string(elements) +
            " expected=" + std::to_string(required_elements));
     }
-    if (fields.data_type != QNN_DATATYPE_FLOAT_32) {
-      fail("Tensor " + name_ + " must be QNN_DATATYPE_FLOAT_32 for this float runner");
-    }
+    element_bytes_ = element_size(data_type_);
+    data_.resize(elements_ * element_bytes_);
+    validate_quantization();
     bind_owned_fields();
   }
 
   Qnn_Tensor_t* tensor() { return &tensor_; }
-  float* data() { return data_.data(); }
-  size_t bytes() const { return data_.size() * sizeof(float); }
+  void* data() { return data_.data(); }
+  const void* data() const { return data_.data(); }
+  size_t bytes() const { return data_.size(); }
+  size_t float_bytes() const { return elements_ * sizeof(float); }
   const std::string& name() const { return name_; }
   const std::vector<uint32_t>& dimensions() const { return dimensions_; }
 
+  void copy_from_float(const float* source) {
+    if (data_type_ == QNN_DATATYPE_FLOAT_32) {
+      std::memcpy(data_.data(), source, float_bytes());
+      return;
+    }
+    const auto [scale, offset] = scale_offset();
+    switch (data_type_) {
+      case QNN_DATATYPE_UFIXED_POINT_8:
+        quantize<uint8_t>(source, scale, offset);
+        return;
+      case QNN_DATATYPE_UFIXED_POINT_16:
+        quantize<uint16_t>(source, scale, offset);
+        return;
+      case QNN_DATATYPE_UFIXED_POINT_32:
+        quantize<uint32_t>(source, scale, offset);
+        return;
+      case QNN_DATATYPE_SFIXED_POINT_8:
+        quantize<int8_t>(source, scale, offset);
+        return;
+      case QNN_DATATYPE_SFIXED_POINT_16:
+        quantize<int16_t>(source, scale, offset);
+        return;
+      case QNN_DATATYPE_SFIXED_POINT_32:
+        quantize<int32_t>(source, scale, offset);
+        return;
+      default:
+        fail("Unsupported input tensor datatype for float protocol: " +
+             std::to_string(static_cast<int>(data_type_)));
+    }
+  }
+
+  void copy_to_float(float* destination) const {
+    if (data_type_ == QNN_DATATYPE_FLOAT_32) {
+      std::memcpy(destination, data_.data(), float_bytes());
+      return;
+    }
+    const auto [scale, offset] = scale_offset();
+    switch (data_type_) {
+      case QNN_DATATYPE_UFIXED_POINT_8:
+        dequantize<uint8_t>(destination, scale, offset);
+        return;
+      case QNN_DATATYPE_UFIXED_POINT_16:
+        dequantize<uint16_t>(destination, scale, offset);
+        return;
+      case QNN_DATATYPE_UFIXED_POINT_32:
+        dequantize<uint32_t>(destination, scale, offset);
+        return;
+      case QNN_DATATYPE_SFIXED_POINT_8:
+        dequantize<int8_t>(destination, scale, offset);
+        return;
+      case QNN_DATATYPE_SFIXED_POINT_16:
+        dequantize<int16_t>(destination, scale, offset);
+        return;
+      case QNN_DATATYPE_SFIXED_POINT_32:
+        dequantize<int32_t>(destination, scale, offset);
+        return;
+      default:
+        fail("Unsupported output tensor datatype for float protocol: " +
+             std::to_string(static_cast<int>(data_type_)));
+    }
+  }
+
  private:
+  static size_t element_size(Qnn_DataType_t data_type) {
+    switch (data_type) {
+      case QNN_DATATYPE_FLOAT_32:
+      case QNN_DATATYPE_UFIXED_POINT_32:
+      case QNN_DATATYPE_SFIXED_POINT_32:
+        return 4;
+      case QNN_DATATYPE_UFIXED_POINT_16:
+      case QNN_DATATYPE_SFIXED_POINT_16:
+        return 2;
+      case QNN_DATATYPE_UFIXED_POINT_8:
+      case QNN_DATATYPE_SFIXED_POINT_8:
+        return 1;
+      default:
+        fail("Unsupported QNN tensor datatype: " +
+             std::to_string(static_cast<int>(data_type)));
+    }
+  }
+
+  void validate_quantization() const {
+    if (data_type_ == QNN_DATATYPE_FLOAT_32) return;
+    if (quantize_params_.quantizationEncoding != QNN_QUANTIZATION_ENCODING_SCALE_OFFSET &&
+        quantize_params_.quantizationEncoding != QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET) {
+      fail("Tensor " + name_ + " requires unsupported quantization encoding " +
+           std::to_string(static_cast<int>(quantize_params_.quantizationEncoding)));
+    }
+    const auto [scale, unused_offset] = scale_offset();
+    (void)unused_offset;
+    if (!(scale > 0.0f) || !std::isfinite(scale)) {
+      fail("Tensor " + name_ + " has an invalid quantization scale");
+    }
+  }
+
+  std::pair<float, int32_t> scale_offset() const {
+    if (quantize_params_.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
+      return {quantize_params_.scaleOffsetEncoding.scale,
+              quantize_params_.scaleOffsetEncoding.offset};
+    }
+    if (quantize_params_.quantizationEncoding == QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET) {
+      return {quantize_params_.bwScaleOffsetEncoding.scale,
+              quantize_params_.bwScaleOffsetEncoding.offset};
+    }
+    fail("Tensor " + name_ + " has no supported scale-offset quantization");
+  }
+
+  template <typename T>
+  void quantize(const float* source, float scale, int32_t offset) {
+    auto* destination = reinterpret_cast<T*>(data_.data());
+    const double minimum = static_cast<double>(std::numeric_limits<T>::lowest());
+    const double maximum = static_cast<double>(std::numeric_limits<T>::max());
+    for (size_t i = 0; i < elements_; ++i) {
+      double value = std::round(static_cast<double>(source[i]) / scale - offset);
+      value = std::max(minimum, std::min(maximum, value));
+      destination[i] = static_cast<T>(value);
+    }
+  }
+
+  template <typename T>
+  void dequantize(float* destination, float scale, int32_t offset) const {
+    const auto* source = reinterpret_cast<const T*>(data_.data());
+    for (size_t i = 0; i < elements_; ++i) {
+      destination[i] = (static_cast<float>(source[i]) + offset) * scale;
+    }
+  }
+
   void bind_owned_fields() {
     Qnn_ClientBuffer_t client_buffer{data_.data(), static_cast<uint32_t>(bytes())};
     if (tensor_.version == QNN_TENSOR_VERSION_1) {
@@ -237,9 +386,13 @@ class TensorBinding {
 
   Qnn_Tensor_t tensor_{};
   std::string name_;
+  Qnn_DataType_t data_type_ = QNN_DATATYPE_UNDEFINED;
+  Qnn_QuantizeParams_t quantize_params_ = QNN_QUANTIZE_PARAMS_INIT;
   std::vector<uint32_t> dimensions_;
   std::vector<uint8_t> dynamic_dimensions_;
-  std::vector<float> data_;
+  size_t elements_ = 0;
+  size_t element_bytes_ = 0;
+  std::vector<uint8_t> data_;
 };
 
 enum class ReadStatus { kComplete, kCleanEof, kShortEof, kError };
@@ -311,18 +464,26 @@ class QnnRunner {
 
   void run() {
     std::fprintf(stderr,
-                 "QNN_PERSISTENT_READY backend=HTP graph=%s input=%s output=%s context_loads=1\n",
+                 "QNN_PERSISTENT_READY backend=HTP graph=%s input=%s output=%s "
+                 "protocol=%s context_loads=1\n",
                  graph_name_.c_str(), shape_string(input_->dimensions()).c_str(),
-                 shape_string(output_->dimensions()).c_str());
+                 shape_string(output_->dimensions()).c_str(),
+                 options_.raw_io ? "native" : "float32");
     std::fflush(stderr);
 
     uint64_t frame = 0;
     double execute_total_ms = 0.0;
+    std::vector<float> input_float(options_.input_elements);
+    std::vector<float> output_float(options_.output_elements);
     while (true) {
-      const ReadStatus status = read_exact(STDIN_FILENO, input_->data(), kInputBytes);
+      const ReadStatus status = options_.raw_io
+                                    ? read_exact(STDIN_FILENO, input_->data(), input_->bytes())
+                                    : read_exact(STDIN_FILENO, input_float.data(),
+                                                 input_->float_bytes());
       if (status == ReadStatus::kCleanEof) break;
       if (status == ReadStatus::kShortEof) fail("stdin closed in the middle of an input tensor");
       if (status == ReadStatus::kError) fail("stdin read failed: " + std::string(std::strerror(errno)));
+      if (!options_.raw_io) input_->copy_from_float(input_float.data());
 
       const auto start = std::chrono::steady_clock::now();
       const Qnn_ErrorHandle_t execute_status = qnn_.graphExecute(
@@ -341,7 +502,11 @@ class QnnRunner {
                      static_cast<unsigned long long>(frame), execute_ms);
         std::fflush(stderr);
       }
-      if (!write_exact(STDOUT_FILENO, output_->data(), kOutputBytes)) {
+      if (!options_.raw_io) output_->copy_to_float(output_float.data());
+      const void* output_data = options_.raw_io ? output_->data() : output_float.data();
+      const size_t output_bytes =
+          options_.raw_io ? output_->bytes() : output_->float_bytes();
+      if (!write_exact(STDOUT_FILENO, output_data, output_bytes)) {
         fail("stdout write failed: " + std::string(std::strerror(errno)));
       }
     }
@@ -500,17 +665,17 @@ class QnnRunner {
     const auto [graphs, graph_count] = graph_array(binary_info);
     if (!graphs || graph_count != 1) {
       system_.systemContextFree(system_context);
-      fail("Depth runner requires exactly one graph; metadata reported " +
+      fail("Persistent runner requires exactly one graph; metadata reported " +
            std::to_string(graph_count));
     }
     const GraphMetadataView metadata = graph_view(graphs[0]);
     if (!metadata.name || metadata.input_count != 1 || metadata.output_count != 1) {
       system_.systemContextFree(system_context);
-      fail("Depth graph must contain exactly one input and one output tensor");
+      fail("Persistent graph must contain exactly one input and one output tensor");
     }
     graph_name_ = metadata.name;
-    input_ = std::make_unique<TensorBinding>(metadata.inputs[0], kInputElements);
-    output_ = std::make_unique<TensorBinding>(metadata.outputs[0], kOutputElements);
+    input_ = std::make_unique<TensorBinding>(metadata.inputs[0], options_.input_elements);
+    output_ = std::make_unique<TensorBinding>(metadata.outputs[0], options_.output_elements);
     system_.systemContextFree(system_context);
 
     if (!qnn_.contextCreateFromBinary) fail("QnnContext_createFromBinary is unavailable");
@@ -525,9 +690,11 @@ class QnnRunner {
     }
 
     std::fprintf(stderr,
-                 "Context loaded once: bytes=%zu graph=%s input=%s(%zu bytes) output=%s(%zu bytes)\n",
+                 "Context loaded once: bytes=%zu graph=%s input=%s(%zu native bytes, %zu float bytes) "
+                 "output=%s(%zu native bytes, %zu float bytes)\n",
                  context_binary_.size(), graph_name_.c_str(), input_->name().c_str(), input_->bytes(),
-                 output_->name().c_str(), output_->bytes());
+                 input_->float_bytes(), output_->name().c_str(), output_->bytes(),
+                 output_->float_bytes());
   }
 
   Options options_;

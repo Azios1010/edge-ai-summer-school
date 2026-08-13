@@ -4,7 +4,7 @@ project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 sys.path.append(project_root)
 import numpy as np
 import time
-from src.inference import create_estimator
+from src.models import create_estimator
 
 def main():
     print("Testing NPU Estimator via create_estimator...")

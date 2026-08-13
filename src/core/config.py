@@ -9,6 +9,22 @@ MODEL_ONNX_PATH = os.path.join(ROOT_DIR, "models", "depth_anything_v2_small", "m
 MODEL_QNN_PATH = os.path.join(ROOT_DIR, "models", "depth_anything_v2_small", "model_qnn")
 INPUT_SIZE = (518, 518)
 
+# YOLO11n indoor object detection (QNN W8A16 context binary)
+YOLO_QNN_CONTEXT_PATH = os.environ.get(
+    "SS_EDGEAI_YOLO_CONTEXT",
+    os.path.join(
+        ROOT_DIR,
+        "models",
+        "yolo11n",
+        "model_qnn",
+        "yolo11n-w8a16.serialized.bin",
+    ),
+)
+YOLO_CONFIDENCE_THRESHOLD = 0.45
+YOLO_IOU_THRESHOLD = 0.50
+YOLO_MAX_DETECTIONS = 50
+YOLO_FRAME_INTERVAL = 3
+
 # Data paths
 INPUT_DIR = os.path.join(ROOT_DIR, "data", "input")
 OUTPUT_DIR = os.path.join(ROOT_DIR, "data", "output")
